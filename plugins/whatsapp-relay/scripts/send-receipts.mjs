@@ -1,0 +1,172 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
+import path from "node:path";
+
+import { assertCompanionSendAllowed, sendMessageWithAck } from "./send-message.mjs";
+
+const TEN_MINUTES = 600_000;
+const DAY = 86_400_000;
+const lastSweep = new Map();
+
+// Sweep at most once per account per hour during normal use. Skip files
+// that another process is updating. A stale outbox item cannot recreate a receipt.
+function prune(dir, now) {
+  if (now - (lastSweep.get(dir) ?? 0) < 3_600_000) return;
+  lastSweep.set(dir, now);
+  const folder = path.join(dir, "send-receipts");
+  for (const name of readdirSync(folder)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const file = path.join(folder, name);
+    try {
+      if (now - read(file)?.created < DAY) continue;
+      change(dir, name.slice(0, 64), current => {
+        if (current && now - current.created >= DAY) unlinkSync(file);
+      });
+    } catch {
+      // A concurrent writer or a damaged record must not block other sends.
+    }
+  }
+}
+
+// Keep a small receipt per distinct request. Never write message text or phone
+// numbers here. The runtime already isolates accounts in separate directories.
+function receiptFile(dir, key) {
+  if (key.length !== 64 || !/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid WhatsApp receipt key.");
+  return path.join(dir, "send-receipts", key + ".json");
+}
+
+function read(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  }
+}
+
+// Serialize the short read/replace operation across MCP processes and the
+// controller. Never hold a filesystem lock over a network operation.
+function change(dir, key, update) {
+  const file = receiptFile(dir, key);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const lock = file + ".lock";
+  try {
+    writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    throw new Error("Another send owns this receipt. Check its status before trying again.");
+  }
+  try {
+    const current = read(file);
+    const next = update(current);
+    if (!next) return current;
+    const tmp = file + "." + randomUUID() + ".tmp";
+    writeFileSync(tmp, JSON.stringify(next), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, file);
+    return next;
+  } finally {
+    unlinkSync(lock);
+  }
+}
+
+export function readReceipt(dir, id) {
+  const result = read(receiptFile(dir, id.split(".")[0]));
+  if (!result || result.id !== id) throw new Error("Unknown or expired receipt for this account.");
+  return result;
+}
+
+export function reserveText(dir, recipient, text, repeatId = "", now = Date.now()) {
+  const key = createHash("sha256").update(JSON.stringify([recipient, text.trim(), repeatId])).digest("hex");
+  let duplicate = true;
+  const receipt = change(dir, key, previous => {
+    if (previous) {
+      const confirmed = previous.status === "sent";
+      const ttl = confirmed && !repeatId ? TEN_MINUTES : DAY;
+      if (previous.status !== "failed" && now - previous.created < ttl) return;
+    }
+    duplicate = false;
+    return { id: key + "." + randomUUID(), created: now, status: "queued", messages: [] };
+  });
+  prune(dir, now);
+  return { receipt, duplicate };
+}
+
+function transition(dir, id, update) {
+  return change(dir, id.split(".")[0], current => {
+    if (current?.id !== id) throw new Error("Stale WhatsApp send request.");
+    return update(current);
+  });
+}
+
+export function cancelBeforeDispatch(dir, id) {
+  return transition(dir, id, current => current.status === "queued" ? { ...current, status: "failed" } : null);
+}
+
+export function describeReceipt(record, duplicate = false) {
+  return [
+    duplicate ? "Duplicate blocked. No new message sent." : "",
+    "receipt: " + record.id, "status: " + record.status,
+    ...record.messages.map(m => "message_id: " + m.messageId + " (" + m.statusLabel + ")"),
+    record.status === "sent" ? "WhatsApp accepted all parts. Only delivery_ack or higher confirms delivery."
+      : record.status === "failed" ? "Stopped before dispatch."
+      : "Check whatsapp_send_status or the phone before any further send."
+  ].filter(Boolean).join("\n");
+}
+
+// Only an explicit international phone JID can start a new conversation.
+// A name or ambiguous match must still go through normal chat resolution.
+export function isNewPhoneChat(chatId) {
+  return typeof chatId === "string" && /^[1-9]\d{6,14}@s\.whatsapp\.net$/.test(chatId);
+}
+
+export async function dispatchText(runtime, { receiptId, chatId, newPhoneChat }, parts, remember = () => {}) {
+  const dir = runtime.paths.accountDir;
+  let claimed = false;
+  const record = transition(dir, receiptId, current => {
+    if (current.status !== "queued") return;
+    claimed = true;
+    return { ...current, status: "sending" };
+  });
+  if (!claimed) return record;
+
+  let dispatched = false;
+  function save(index, message) {
+    return transition(dir, receiptId, current => {
+      const messages = [...current.messages];
+      messages[index] = message;
+      const status = message.statusLabel === "error" ? "rejected"
+        : messages.length === parts.length ? "sent"
+        : current.status === "unconfirmed" ? "partial" : "sending";
+      return { ...current, status, messages };
+    });
+  }
+  try {
+    const socket = await runtime.ensureConnected();
+    await assertCompanionSendAllowed(socket);
+    if (newPhoneChat) {
+      const hits = await socket.onWhatsApp(chatId);
+      if (!hits?.some(hit => hit.exists === true && hit.jid === chatId)) {
+        throw new Error("Could not verify this exact WhatsApp number.");
+      }
+    }
+    for (const [index, text] of parts.entries()) {
+      dispatched = true;
+      const sent = await sendMessageWithAck(socket, chatId, { text }, {
+        preflight: false, onLateAck: result => save(index, result)
+      });
+      save(index, sent);
+      remember(sent.messageId);
+    }
+    return readReceipt(dir, receiptId);
+  } catch (error) {
+    // No automatic retries after dispatch, even if a later part failed.
+    const rejected = error.code === "ERR_WHATSAPP_SEND_REJECTED";
+    const messageId = error.details?.messageId;
+    const result = transition(dir, receiptId, current => ({
+      ...current,
+      status: !dispatched ? "failed" : rejected ? "rejected" : "unconfirmed",
+      messages: messageId ? [...current.messages, { messageId, statusLabel: rejected ? "error" : "unconfirmed" }] : current.messages
+    }));
+    throw Object.assign(new Error(error.message + "\n" + describeReceipt(result)), { retryable: false, code: error.code });
+  }
+}

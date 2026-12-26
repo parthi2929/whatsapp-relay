@@ -28,6 +28,7 @@ import {
   permissionLevelHelpList,
   resolvePermissionLevel
 } from "./controller-permissions.mjs";
+import { dispatchText } from "./send-receipts.mjs";
 import { drainControllerCommands } from "./controller-outbox.mjs";
 import { ControllerStateStore, defaultProjectSession } from "./controller-state.mjs";
 import { assertCompanionSendAllowed, sendMessageWithAck } from "./send-message.mjs";
@@ -2060,6 +2061,15 @@ export class WhatsAppControllerBridge {
           throw invalidControllerCommandError(
             "Controller send_message command is missing payload.text."
           );
+        }
+        if (command.payload.receiptId) {
+          await dispatchText(
+            this.runtimeForAccount(command.payload.accountId),
+            command.payload,
+            splitMessage(command.payload.text),
+            id => this.rememberOutgoingMessage(id)
+          );
+          return;
         }
         await this.sendTextMessage(command.payload.chatId, command.payload.text, {
           accountId: command.payload.accountId ?? this.accountId

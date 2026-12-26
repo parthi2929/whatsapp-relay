@@ -111,125 +111,105 @@ export async function sendMessageWithAck(
   socket,
   chatId,
   content,
-  { timeoutMs = DEFAULT_ACK_TIMEOUT_MS, preflight = true } = {}
+  { timeoutMs = DEFAULT_ACK_TIMEOUT_MS, preflight = true, onLateAck } = {}
 ) {
-  if (preflight) {
-    await assertCompanionSendAllowed(socket);
-  }
-
-  if (!socket?.ev || typeof socket.ev.on !== "function" || typeof socket.ev.off !== "function") {
+  if (preflight) await assertCompanionSendAllowed(socket);
+  if (!socket?.ev?.on || !socket.ev.off) {
     throw sendError("WhatsApp socket event tracking is unavailable.", {
-      code: "ERR_WHATSAPP_ACK_TRACKING_UNAVAILABLE",
-      retryable: false
+      code: "ERR_WHATSAPP_ACK_TRACKING_UNAVAILABLE"
     });
   }
 
-  const bufferedUpdates = new Map();
-  let messageId = null;
-  let resolveAck;
-  let rejectAck;
-  let settled = false;
-
-  const ackPromise = new Promise((resolve, reject) => {
-    resolveAck = resolve;
-    rejectAck = reject;
-  });
-  // The timer can reject before the caller awaits ackPromise (slow media upload).
-  // Mark the rejection as handled here so Node does not exit; the caller still gets it.
-  ackPromise.catch(() => {});
-
+  // Baileys can emit a server ack before sendMessage returns its generated ID.
+  // Never count a local echo, pending status, or a receipt for another message.
+  const early = new Map();
+  let messageId, timer, lateTimer, resolveAck, settled = false;
+  const receipt = new Promise(resolve => { resolveAck = resolve; });
+  const ws = socket.ws?.on && socket.ws?.off ? socket.ws : null;
   const cleanup = () => {
-    socket.ev.off("messages.update", handleUpdates);
     clearTimeout(timer);
+    clearTimeout(lateTimer);
+    socket.ev.off("messages.update", updates);
+    ws?.off("CB:ack,class:message", serverAck);
   };
-
-  const finish = (callback, value) => {
-    if (settled) {
+  function observe(id, update) {
+    if (settled || !id || update?.status == null) return;
+    const status = Number(update.status);
+    if (!Number.isInteger(status) || status < MESSAGE_STATUS.ERROR ||
+        status === MESSAGE_STATUS.PENDING || status > MESSAGE_STATUS.PLAYED) return;
+    if (!messageId) {
+      const prev = early.get(id);
+      if (!prev || status === MESSAGE_STATUS.ERROR || (prev.status !== MESSAGE_STATUS.ERROR && status > prev.status)) {
+        early.set(id, { ...update, status });
+      }
       return;
     }
+    if (id !== messageId) return;
     settled = true;
     cleanup();
-    callback(value);
-  };
-
-  const inspectUpdate = (update = {}) => {
-    const status = Number(update.status);
-    if (status === MESSAGE_STATUS.ERROR) {
-      const failure = extractFailureDetails(update);
-      const suffix = failure.parameters.length
-        ? ` Server details: ${failure.parameters.join(" | ")}.`
-        : "";
-      finish(
-        rejectAck,
-        sendError(`WhatsApp rejected message ${messageId}.${suffix}`, {
-          code: "ERR_WHATSAPP_SEND_REJECTED",
-          retryable: false,
-          details: {
-            messageId,
-            status,
-            ...failure
-          }
-        })
-      );
-      return;
-    }
-
-    if (Number.isFinite(status) && status >= MESSAGE_STATUS.SERVER_ACK) {
-      finish(resolveAck, {
-        messageId,
-        status,
-        statusLabel: statusLabel(status)
+    const result = { messageId, status, statusLabel: statusLabel(status) };
+    if (lateTimer) {
+      Promise.resolve().then(() => onLateAck(result)).catch(error => {
+        console.warn("Could not save late WhatsApp acknowledgement", error.code);
       });
-    }
-  };
-
-  function handleUpdates(updates = []) {
-    for (const item of updates) {
-      const id = item?.key?.id;
-      if (!id) {
-        continue;
-      }
-
-      if (messageId === id) {
-        inspectUpdate(item.update);
-      } else {
-        bufferedUpdates.set(id, item.update ?? {});
-      }
+    } else {
+      resolveAck({ ...result, ...extractFailureDetails(update) });
     }
   }
+  function updates(items = []) {
+    for (const { key, update } of items) {
+      if (key?.fromMe !== false) observe(key?.id, update);
+    }
+  }
+  function serverAck(node) {
+    const a = node?.attrs;
+    if (node?.tag !== "ack" || a?.class !== "message") return;
+    observe(a.id, a.error
+      ? { status: MESSAGE_STATUS.ERROR, messageStubParameters: [a.error] }
+      : { status: MESSAGE_STATUS.SERVER_ACK });
+  }
 
-  socket.ev.on("messages.update", handleUpdates);
-  const timer = setTimeout(() => {
-    finish(
-      rejectAck,
-      sendError(
-        `WhatsApp server acknowledgement timed out${messageId ? ` for message ${messageId}` : ""}. Delivery is unconfirmed.`,
-        {
-          code: "ERR_WHATSAPP_ACK_TIMEOUT",
-          retryable: false,
-          details: { messageId, timeoutMs }
-        }
-      )
-    );
-  }, timeoutMs);
-
+  socket.ev.on("messages.update", updates);
+  ws?.on("CB:ack,class:message", serverAck);
   try {
     const sent = await socket.sendMessage(chatId, content);
-    messageId = sent?.key?.id ?? null;
+    messageId = sent?.key?.id;
     if (!messageId) {
-      finish(
-        rejectAck,
-        sendError("WhatsApp accepted the local send call without returning a message ID.", {
-          code: "ERR_WHATSAPP_MESSAGE_ID_MISSING",
-          retryable: false
-        })
-      );
-    } else if (bufferedUpdates.has(messageId)) {
-      inspectUpdate(bufferedUpdates.get(messageId));
+      throw sendError("WhatsApp returned no message ID. Check the phone before resending.", {
+        code: "ERR_WHATSAPP_MESSAGE_ID_MISSING"
+      });
     }
   } catch (error) {
-    finish(rejectAck, error);
+    cleanup();
+    // A disconnect after dispatch can mean WhatsApp already accepted the message.
+    // The controller must never automatically replay an ambiguous send.
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { retryable: false });
   }
 
-  return ackPromise;
+  // Pacing and media uploads are outside the acknowledgement window.
+  timer = setTimeout(() => {
+    if (onLateAck) {
+      lateTimer = setTimeout(cleanup, 120_000);
+      lateTimer.unref();
+    } else {
+      cleanup();
+    }
+    resolveAck(null);
+  }, timeoutMs);
+  observe(messageId, early.get(messageId));
+  early.clear();
+  const result = await receipt;
+  if (!result) {
+    throw sendError(
+      'WhatsApp confirmation pending for ' + messageId + '. Check the original send before resending.',
+      { code: "ERR_WHATSAPP_ACK_TIMEOUT", details: { messageId, timeoutMs } }
+    );
+  }
+  if (result.status === MESSAGE_STATUS.ERROR) {
+    const reason = result.parameters.join(" | ");
+    throw sendError('WhatsApp rejected message ' + messageId + (reason ? '. ' + reason : '.'), {
+      code: "ERR_WHATSAPP_SEND_REJECTED", details: result
+    });
+  }
+  return { messageId, status: result.status, statusLabel: result.statusLabel };
 }

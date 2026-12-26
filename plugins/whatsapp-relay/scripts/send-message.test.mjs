@@ -1,0 +1,188 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { sendMessageWithAck } from "./send-message.mjs";
+import { reserveText, dispatchText, readReceipt, describeReceipt, isNewPhoneChat } from "./send-receipts.mjs";
+
+const jid = "19995550123@s.whatsapp.net";
+const ackEvent = "CB:ack,class:message";
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), "relay-ack-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const socket = {
+    ev: new EventEmitter(), ws: new EventEmitter(), count: 0,
+    ack(id, extra) {
+      this.ws.emit(ackEvent, { tag: "ack", attrs: { id, class: "message", ...extra } });
+    },
+    update(id, status, fromMe = true) {
+      this.ev.emit("messages.update", [{ key: { id, fromMe }, update: { status } }]);
+    },
+    async sendMessage() {
+      const id = "msg" + ++this.count;
+      this.ack(id);
+      return { key: { id } };
+    }
+  };
+  const runtime = { paths: { accountDir: dir }, ensureConnected: async () => socket };
+  const reserve = (text = "hello") => reserveText(dir, jid, text);
+  const payload = (receiptId = reserve().receipt.id) => ({ receiptId, chatId: jid });
+  return { dir, runtime, socket, reserve, payload };
+}
+
+test("early raw message ack survives pacing and upload time beyond timeout", async t => {
+  const { socket } = fixture(t);
+  socket.sendMessage = async () => {
+    await wait(25);
+    socket.ack("one");
+    return { key: { id: "one" } };
+  };
+  const result = await sendMessageWithAck(socket, jid, { text: "hi" }, { timeoutMs: 5 });
+  assert.equal(result.statusLabel, "server_ack");
+  assert.equal(socket.ev.listenerCount("messages.update"), 0);
+  assert.equal(socket.ws.listenerCount(ackEvent), 0);
+});
+
+test("receipt fallback works without raw socket and preserves the strongest early receipt", async t => {
+  const { socket } = fixture(t);
+  delete socket.ws;
+  socket.sendMessage = async () => {
+    socket.update("one", 3);
+    socket.update("one", 2);
+    return { key: { id: "one" } };
+  };
+  assert.equal((await sendMessageWithAck(socket, jid, {})).statusLabel, "delivery_ack");
+});
+
+test("ignore echoes, pending, unrelated, wrong class and incoming events, then reconcile late ack", async t => {
+  const { socket } = fixture(t);
+  socket.sendMessage = async () => {
+    socket.ev.emit("messages.upsert", { messages: [{ key: { id: "one", fromMe: true } }] });
+    socket.ack("other");
+    socket.ack("one", { class: "receipt" });
+    socket.update("one", 3, false);
+    socket.update("one", 1);
+    return { key: { id: "one" } };
+  };
+  let late;
+  await assert.rejects(sendMessageWithAck(socket, jid, {}, {
+    timeoutMs: 5, onLateAck: result => { late = result; }
+  }), { code: "ERR_WHATSAPP_ACK_TIMEOUT", retryable: false });
+  socket.ack("one");
+  await wait(0);
+  assert.equal(late.statusLabel, "server_ack");
+  assert.equal(socket.ws.listenerCount(ackEvent), 0);
+});
+
+test("a server rejection or transport failure never triggers controller replay", async t => {
+  const { socket } = fixture(t);
+  socket.sendMessage = async () => {
+    socket.ack("one", { error: "463" });
+    return { key: { id: "one" } };
+  };
+  await assert.rejects(sendMessageWithAck(socket, jid, {}), { code: "ERR_WHATSAPP_SEND_REJECTED", retryable: false });
+  socket.sendMessage = async () => { throw new Error("transport closed"); };
+  await assert.rejects(sendMessageWithAck(socket, jid, {}), { retryable: false });
+  assert.equal(socket.ev.listenerCount("messages.update"), 0);
+  assert.equal(socket.ws.listenerCount(ackEvent), 0);
+});
+
+test("concurrent MCP attempts and replay after reopening the account send only once", async t => {
+  const { dir, socket, runtime, reserve, payload } = fixture(t);
+  const job = payload();
+  assert.equal(reserve().duplicate, true);
+  await Promise.all([dispatchText(runtime, job, ["hello"]), dispatchText(runtime, job, ["hello"])]);
+  const reopened = { ...runtime, paths: { accountDir: dir } };
+  const previous = await dispatchText(reopened, job, ["hello"]);
+  assert.equal(previous.status, "sent");
+  assert.equal(socket.count, 1);
+  assert.equal(reserve().receipt.messages[0].messageId, "msg1");
+  assert.match(describeReceipt(previous, true), /Duplicate blocked/);
+  const folder = join(dir, "send-receipts");
+  for (const file of readdirSync(folder)) {
+    assert.doesNotMatch(readFileSync(join(folder, file), "utf8"), /hello|19995550123/);
+  }
+  assert.equal(reserveText(dir, jid, "hello", "", Date.now() + 601000).duplicate, false);
+  await assert.rejects(dispatchText(runtime, job, ["hello"]), /Stale/);
+  assert.equal(socket.count, 1);
+});
+
+test("account, recipient, text and intentional repeats have independent receipts", t => {
+  const { dir, reserve } = fixture(t);
+  const second = fixture(t);
+  const first = reserve();
+  assert.equal(second.reserve().duplicate, false);
+  assert.equal(reserve("other").duplicate, false);
+  assert.equal(reserveText(dir, "other", "hello").duplicate, false);
+  assert.equal(reserveText(dir, jid, "hello", "repeat1").duplicate, false);
+  assert.equal(reserveText(dir, jid, "hello", "repeat1").duplicate, true);
+  assert.throws(() => readReceipt(second.dir, first.receipt.id));
+  assert.throws(() => readReceipt(dir, "../../x"));
+});
+
+test("an ambiguous error on part two preserves the first ID and blocks further attempts", async t => {
+  const { runtime, socket, reserve, payload } = fixture(t);
+  const job = payload();
+  const original = socket.sendMessage.bind(socket);
+  socket.sendMessage = async () => {
+    if (socket.count) throw new Error("offline");
+    return original();
+  };
+  await assert.rejects(dispatchText(runtime, job, ["part1", "part2"]), { retryable: false });
+  assert.equal(reserve().duplicate, true);
+  const result = await dispatchText(runtime, job, ["part1", "part2"]);
+  assert.equal(result.status, "unconfirmed");
+  assert.equal(result.messages[0].messageId, "msg1");
+  assert.equal(socket.count, 1);
+});
+
+test("verify an uncached phone recipient before dispatch and preserve restriction checks", async t => {
+  const { runtime, socket, reserve, payload } = fixture(t);
+  assert.equal(isNewPhoneChat(jid), true);
+  for (const value of ["name", "123", "19995550123@lid", "123456789@g.us"]) {
+    assert.equal(isNewPhoneChat(value), false);
+  }
+  const attempt = () => dispatchText(runtime, { ...payload(), newPhoneChat: true }, ["hello"]);
+  socket.onWhatsApp = async () => [{ jid: "other", exists: true }];
+  await assert.rejects(attempt(), /exact WhatsApp number/);
+  socket.onWhatsApp = async () => [{ jid, exists: true }];
+  socket.fetchAccountReachoutTimelock = async () => ({ isActive: true });
+  await assert.rejects(attempt(), { code: "ERR_WHATSAPP_COMPANION_RESTRICTED" });
+  assert.equal(socket.count, 0);
+  socket.fetchAccountReachoutTimelock = async () => null;
+  assert.equal((await attempt()).status, "sent");
+  assert.equal(reserve().duplicate, true);
+  assert.equal(socket.count, 1);
+});
+
+test("a late receipt updates the original record while a duplicate stays blocked", async t => {
+  const { dir, runtime, socket, reserve, payload } = fixture(t);
+  const job = payload();
+  socket.sendMessage = async () => ({ key: { id: "late" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = assert.rejects(dispatchText(runtime, job, ["hello"]), {
+    code: "ERR_WHATSAPP_ACK_TIMEOUT", retryable: false
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(15001);
+  await result;
+  assert.equal(readReceipt(dir, job.receiptId).status, "unconfirmed");
+  assert.equal(reserve().duplicate, true);
+  socket.update("late", 3);
+  await new Promise(resolve => setImmediate(resolve));
+  const saved = readReceipt(dir, job.receiptId);
+  assert.equal(saved.status, "sent");
+  assert.equal(saved.messages[0].statusLabel, "delivery_ack");
+  assert.equal(socket.ev.listenerCount("messages.update"), 0);
+});
+
+test("old receipts expire on subsequent use without releasing a fresh reservation", t => {
+  const { dir, reserve } = fixture(t);
+  const first = reserve();
+  const next = reserveText(dir, jid, "second", "", Date.now() + 86_400_001);
+  assert.throws(() => readReceipt(dir, first.receipt.id), /expired/);
+  assert.equal(readReceipt(dir, next.receipt.id).status, "queued");
+});

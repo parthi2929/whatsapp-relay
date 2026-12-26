@@ -17,7 +17,9 @@ import {
 import { defaultAccountId, getAccountPaths, normalizeAccountId } from "./paths.mjs";
 import { resolveJidAliases } from "./jid-aliases.mjs";
 import { WhatsAppRuntime } from "./runtime.mjs";
-import { sendMessageWithAck } from "./send-message.mjs";
+import {
+  cancelBeforeDispatch, describeReceipt, dispatchText, isNewPhoneChat, readReceipt, reserveText
+} from "./send-receipts.mjs";
 import { normalizeTtsProvider } from "./voice-replier.mjs";
 
 const runtimes = new Map();
@@ -227,7 +229,7 @@ function formatResolution(resolution) {
   return lines;
 }
 
-async function resolveChatOrError(runtime, { chatId, chatName }) {
+async function resolveChatOrError(runtime, { chatId, chatName, allowNewPhone = false }) {
   const aliasInput = chatId ?? chatName;
   const aliasInfo = await resolveJidAliases(aliasInput, {
     authDir: runtime.paths.authDir,
@@ -247,6 +249,10 @@ async function resolveChatOrError(runtime, { chatId, chatName }) {
       aliasInfo,
       chatIds: unique(resolved.candidates.map((candidate) => candidate.id))
     };
+  }
+
+  if (allowNewPhone && !chatName && isNewPhoneChat(chatId) && !resolved.candidates.length) {
+    return { chat: { id: chatId }, aliases: [chatId], newPhoneChat: true };
   }
 
   if (resolved.candidates.length > 1) {
@@ -763,40 +769,59 @@ server.tool(
 );
 
 server.tool(
+  "whatsapp_send_status",
+  "Look up a relay receipt without connecting or sending. Use the same account as the original send.",
+  { account: z.string().min(1).optional(), receiptId: z.string().min(1) },
+  async ({ account, receiptId }) => {
+    try {
+      const paths = getAccountPaths(await resolveAccountId(account));
+      return textResult(describeReceipt(readReceipt(paths.accountDir, receiptId)));
+    } catch (error) {
+      return textResult(error.message, { isError: true });
+    }
+  }
+);
+
+server.tool(
   "whatsapp_send_message",
-  "Send a text message to a WhatsApp chat identified by id or name, resolving phone/LID aliases when possible.",
+  "Send once. For a verified new phone contact use the exact international chatId ending in @s.whatsapp.net. Check pending receipts with whatsapp_send_status.",
   {
     account: z.string().min(1).optional(),
     chatId: z.string().min(1).optional(),
     chatName: z.string().min(1).optional(),
-    text: z.string().min(1).max(4000)
+    text: z.string().min(1).max(4000),
+    repeatId: z.string().trim().min(1).max(128).optional().describe(
+      "Only for a deliberately repeated message authorized by the user. Reuse this same ID for retries."
+    )
   },
-  async ({ account, chatId, chatName, text }) => {
+  async ({ account, chatId, chatName, text, repeatId }) => {
     try {
+      if (!text.trim()) throw new Error("Message text is empty.");
       const runtime = await getInitializedRuntime(account);
-      const resolution = await resolveChatOrError(runtime, { chatId, chatName });
+      const resolution = await resolveChatOrError(runtime, { chatId, chatName, allowNewPhone: true });
       const chat = resolution.chat;
-      const bridgeState = await getBridgeState();
-
-      if (bridgeState.ownsLiveSession) {
-        await enqueueControllerCommand({
-          type: "send_message",
-          payload: {
-            accountId: runtime.accountId,
-            chatId: chat.id,
-            text
-          }
-        });
-        return textResult(
-          `Queued message to ${chat.displayName} (${chat.id}) through WhatsApp account @${runtime.accountId}.`
-        );
+      const canonical = chat.id.endsWith("@lid")
+        ? (resolution.aliases.find(isNewPhoneChat) ?? chat.id)
+        : chat.id;
+      const bridge = await getBridgeState();
+      const dir = runtime.paths.accountDir;
+      const { receipt, duplicate } = reserveText(dir, canonical, text, repeatId);
+      if (duplicate) return textResult(describeReceipt(receipt, true));
+      const payload = {
+        accountId: runtime.accountId, chatId: chat.id, text, receiptId: receipt.id,
+        newPhoneChat: Boolean(resolution.newPhoneChat)
+      };
+      if (bridge.ownsLiveSession) {
+        try {
+          await enqueueControllerCommand({ type: "send_message", payload });
+        } catch (error) {
+          cancelBeforeDispatch(dir, receipt.id);
+          throw error;
+        }
+        return textResult(describeReceipt(receipt));
       }
-
-      const socket = await runtime.ensureConnected();
-      const sent = await sendMessageWithAck(socket, chat.id, { text });
-      return textResult(
-        `Sent message to ${chat.displayName} (${chat.id}).\nmessage_id: ${sent.messageId}\nstatus: ${sent.statusLabel}`
-      );
+      const result = await dispatchText(runtime, payload, [text]);
+      return textResult(describeReceipt(result));
     } catch (error) {
       return textResult(error.message, { isError: true });
     }

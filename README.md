@@ -161,6 +161,16 @@ whatsapp_send_message account=sales chatName="Ravi" text="Please send the update
 
 Tags are lowercase account names without the `@` when passed to tools. In prose, use `@sales` or `@support` so the target account is obvious.
 
+### Send confirmations and retries
+
+For an uncached contact, supply a verified international phone JID in chatId. The relay checks the exact number before sending. Keep the receipt ID. Call whatsapp_send_status with the same account and receiptId to check a queued or uncertain send without opening another WhatsApp connection.
+
+WhatsApp confirms acceptance with server_ack. A delivery_ack, read or played receipt also confirms delivery. After the 15-second confirmation window, the relay listens for another two minutes while the connection stays open. Check the phone if a send remains unconfirmed.
+
+The MCP text tool blocks identical requests for the same account and recipient for 10 minutes after a confirmed send. It holds uncertain requests for 24 hours. An explicitly requested repeat can use a distinct repeatId. Reuse that ID on retries. Receipts under the local account directory contain IDs, timestamps and status. The relay removes old records during subsequent use. Keep this directory private.
+
+To check the installed code after a local update, run node scripts/verify-installed.mjs from the maintained relay checkout. Pass the installed version folder if the cache holds several versions. Edit the source first and preserve account data when installing.
+
 When you provide a phone number, phone JID, or LID JID, the read, sync, and send tools resolve known WhatsApp aliases first. If one side of a conversation is cached under `917...@s.whatsapp.net` and replies arrive under a mapped `...@lid` chat, the relay selects the chat with the newest activity and reads cached messages across the resolved aliases.
 
 ## Multi-Project Mental Model

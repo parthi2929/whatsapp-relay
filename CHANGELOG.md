@@ -14,6 +14,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Match server acknowledgements by message ID after pacing and upload. Save MCP text receipts for status checks and suppress duplicate direct and queued sends.
+
 - `sendMessageWithAck` no longer crashes the daemon when the ack timer fires before the caller awaits the promise (slow media upload). The rejection is marked as handled and still reaches the caller.
 
 - Shared runtime sends now inherit pacing automatically, including MCP, controller, split-message, and local runtime batch paths.
