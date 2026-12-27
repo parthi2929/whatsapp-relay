@@ -71,9 +71,20 @@ function change(dir, key, update) {
   }
 }
 
+// Keep the current send at the original deduplication key. After the window
+// closes, earlier attempts remain independently addressable for late receipts.
+function historyFile(dir, id) {
+  return receiptFile(dir, createHash("sha256").update(id).digest("hex"));
+}
+
+function expired(record, now = Date.now()) {
+  return !record || now - record.created >= RETENTION;
+}
+
 export function readReceipt(dir, id) {
-  const result = read(receiptFile(dir, id.split(".")[0]));
-  if (!result || result.id !== id) throw new Error("Unknown or expired receipt for this account.");
+  const current = read(receiptFile(dir, id.split(".")[0]));
+  const result = current?.id === id ? current : read(historyFile(dir, id));
+  if (result?.id !== id || expired(result)) throw new Error("Unknown or expired receipt for this account.");
   return result;
 }
 
@@ -84,7 +95,11 @@ export function reserveText(dir, recipient, text, repeatId = "", now = Date.now(
     if (previous) {
       const confirmed = previous.status === "sent";
       const ttl = confirmed && !repeatId ? TEN_MINUTES : DAY;
-      if (previous.status !== "failed" && now - previous.created < ttl) return;
+      const start = confirmed ? previous.confirmedAt ?? previous.created : previous.created;
+      if (previous.status !== "failed" && now - start < ttl) return;
+      if (previous.messages.length && !expired(previous, now)) {
+        renameSync(receiptFile(dir, key), historyFile(dir, previous.id));
+      }
     }
     duplicate = false;
     return { id: key + "." + randomUUID(), created: now, status: "queued", messages: [] };
@@ -95,7 +110,9 @@ export function reserveText(dir, recipient, text, repeatId = "", now = Date.now(
 
 function transition(dir, id, update) {
   return change(dir, id.split(".")[0], current => {
-    if (current?.id !== id) throw new Error("Stale WhatsApp send request.");
+    if (current?.id !== id || expired(current)) {
+      throw Object.assign(new Error("Stale WhatsApp send request."), { retryable: false });
+    }
     return update(current);
   });
 }
@@ -128,9 +145,10 @@ export function recordStatusUpdates(dir, items = []) {
   for (const name of names) {
     if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
     try {
-      if (!read(path.join(dir, "send-receipts", name))?.messages.some(newer)) continue;
+      const candidate = read(path.join(dir, "send-receipts", name));
+      if (expired(candidate) || !candidate.messages.some(newer)) continue;
       change(dir, name.slice(0, 64), current => {
-        if (!current?.messages.some(newer)) return;
+        if (expired(current) || !current.messages.some(newer)) return;
         const messages = current.messages.map(m => {
           if (!newer(m)) return m;
           count += 1;
@@ -139,7 +157,10 @@ export function recordStatusUpdates(dir, items = []) {
         });
         const complete = messages.length === current.parts &&
           messages.every(m => m?.status >= MESSAGE_STATUS.SERVER_ACK);
-        return { ...current, status: complete ? "sent" : current.status, messages };
+        if (complete && current.status !== "sent") {
+          return { ...current, status: "sent", confirmedAt: Date.now(), messages };
+        }
+        return { ...current, messages };
       });
     } catch (error) {
       console.warn("Could not save a WhatsApp delivery receipt", error.code ?? error.message);
@@ -149,7 +170,39 @@ export function recordStatusUpdates(dir, items = []) {
 }
 
 export function isDelivered(record) {
-  return record.status === "sent" && record.messages.every(m => m.status >= MESSAGE_STATUS.DELIVERY_ACK);
+  return record.status === "sent" && record.messages.length > 0 &&
+    record.messages.every(m => m.status >= MESSAGE_STATUS.DELIVERY_ACK);
+}
+
+// A refresh seeks the next confirmation. A saved delivery may still gain a
+// read receipt. The connection and polling share one 15-second budget.
+export async function refreshReceipt(dir, id, connect) {
+  let record = readReceipt(dir, id);
+  const target = isDelivered(record) ? MESSAGE_STATUS.READ : MESSAGE_STATUS.DELIVERY_ACK;
+  const reached = () => isDelivered(record) && record.messages.every(m => m.status >= target);
+  const terminal = () => ["failed", "rejected"].includes(record.status) || reached();
+  if (terminal()) return describeReceipt(record);
+
+  const deadline = Date.now() + 15_000;
+  let timer;
+  try {
+    await Promise.race([
+      connect(),
+      new Promise(resolve => { timer = setTimeout(resolve, 15_000); })
+    ]);
+  } catch {
+    return describeReceipt(readReceipt(dir, id)) + "\nRefresh failed. Showing the saved status.";
+  } finally {
+    clearTimeout(timer);
+  }
+  for (;;) {
+    record = readReceipt(dir, id);
+    if (terminal()) return describeReceipt(record);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise(resolve => setTimeout(resolve, Math.min(500, remaining)));
+  }
+  return describeReceipt(record) + "\nNo further confirmation within 15 seconds.";
 }
 
 export function cancelBeforeDispatch(dir, id) {
@@ -189,9 +242,12 @@ export async function dispatchText(runtime, { receiptId, chatId, newPhoneChat },
     return transition(dir, receiptId, current => {
       const messages = [...current.messages];
       messages[index] = strongest(messages[index], message);
-      const status = message.statusLabel === "error" ? "rejected"
+      const status = messages[index].statusLabel === "error" ? "rejected"
         : messages.length === parts.length ? "sent"
         : current.status === "unconfirmed" ? "partial" : "sending";
+      if (status === "sent" && current.status !== "sent") {
+        return { ...current, status, confirmedAt: Date.now(), messages };
+      }
       return { ...current, status, messages };
     });
   }

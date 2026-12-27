@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { sendMessageWithAck } from "./send-message.mjs";
-import { recordStatusUpdates, isDelivered, reserveText, dispatchText, readReceipt, describeReceipt, isNewPhoneChat } from "./send-receipts.mjs";
+import { recordStatusUpdates, isDelivered, refreshReceipt, reserveText, dispatchText, readReceipt, describeReceipt, isNewPhoneChat } from "./send-receipts.mjs";
 
 const jid = "19995550123@s.whatsapp.net";
 const ackEvent = "CB:ack,class:message";
@@ -222,4 +222,80 @@ test("a delivery receipt resolves an unconfirmed send and ignores accounts witho
   const saved = readReceipt(dir, job.receiptId);
   assert.equal(saved.status, "sent");
   assert.equal(saved.messages[0].statusLabel, "delivery_ack");
+});
+
+test("a repeat after the duplicate window retains the old ID and its later read receipt", async t => {
+  const { dir, runtime, payload, socket } = fixture(t);
+  const first = payload();
+  await dispatchText(runtime, first, ["hello"]);
+  const next = reserveText(dir, jid, "hello", "", Date.now() + 601000);
+  assert.equal(next.duplicate, false);
+  await dispatchText(runtime, payload(next.receipt.id), ["hello"]);
+  assert.equal(recordStatusUpdates(dir, [{ key: { id: "msg1", fromMe: true }, update: { status: 4 } }]), 1);
+  assert.equal(readReceipt(dir, first.receiptId).messages[0].statusLabel, "read");
+  assert.equal(readReceipt(dir, next.receipt.id).messages[0].statusLabel, "server_ack");
+  await assert.rejects(dispatchText(runtime, first, ["hello"]), { retryable: false });
+  assert.equal(socket.count, 2);
+});
+
+test("receipt lookup enforces seven days even if no subsequent send triggers pruning", t => {
+  const { dir, reserve } = fixture(t);
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const { receipt } = reserve();
+  t.mock.timers.tick(7 * 86400000 - 1);
+  assert.equal(readReceipt(dir, receipt.id).id, receipt.id);
+  t.mock.timers.tick(1);
+  assert.throws(() => readReceipt(dir, receipt.id), /expired/);
+});
+
+test("the confirmed duplicate window starts at confirmation even after a long queue", async t => {
+  const { dir, runtime, payload, reserve } = fixture(t);
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const job = payload();
+  t.mock.timers.tick(700000);
+  await dispatchText(runtime, job, ["hello"]);
+  assert.equal(reserve().duplicate, true);
+  assert.equal(reserveText(dir, jid, "hello", "", Date.now() + 600000).duplicate, false);
+});
+
+test("refresh caps a stalled connection at 15 seconds and never resends", async t => {
+  const { dir, runtime, socket, payload } = fixture(t);
+  const job = payload();
+  await dispatchText(runtime, job, ["hello"]);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const result = refreshReceipt(dir, job.receiptId, () => new Promise(() => {}));
+  t.mock.timers.tick(15000);
+  assert.match(await result, /No further confirmation within 15 seconds/);
+  assert.equal(socket.count, 1);
+});
+
+test("refresh preserves a saved result on connection failure and skips already read messages", async t => {
+  const { dir, runtime, payload } = fixture(t);
+  const job = payload();
+  await dispatchText(runtime, job, ["hello"]);
+  let calls = 0;
+  const offline = async () => { calls++; throw new Error("offline"); };
+  const result = await refreshReceipt(dir, job.receiptId, offline);
+  assert.match(result, /server_ack/);
+  assert.match(result, /Refresh failed/);
+  recordStatusUpdates(dir, [{ key: { id: "msg1", fromMe: true }, update: { status: 4 } }]);
+  assert.match(await refreshReceipt(dir, job.receiptId, offline), /msg1 \(read\)/);
+  assert.equal(calls, 1);
+});
+
+test("an uncertain dispatch stays protected for a day while the earlier receipt stays readable", async t => {
+  const { dir, runtime, socket, payload } = fixture(t);
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+  const job = payload();
+  socket.sendMessage = async () => ({ key: { id: "first" } });
+  const pending = assert.rejects(dispatchText(runtime, job, ["hello"]), { code: "ERR_WHATSAPP_ACK_TIMEOUT" });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(15001);
+  await pending;
+  assert.equal(reserveText(dir, jid, "hello", "", start + 86400000 - 1).duplicate, true);
+  assert.equal(reserveText(dir, jid, "hello", "", start + 86400000).duplicate, false);
+  assert.equal(readReceipt(dir, job.receiptId).status, "unconfirmed");
 });

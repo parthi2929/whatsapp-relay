@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Preserve earlier receipts across repeat sends. Start the duplicate window at confirmation and allow 15 seconds for refresh, including connection time.
 - Save delivery and read receipts for as long as an account is connected, including receipts that arrive after a reconnect. `whatsapp_send_status` accepts `refresh` to connect and collect them. Receipts stay for 7 days.
 - Match server acknowledgements by message ID after pacing and upload. Save MCP text receipts for status checks and suppress duplicate direct and queued sends.
 

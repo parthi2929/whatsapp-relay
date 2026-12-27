@@ -18,7 +18,7 @@ import { defaultAccountId, getAccountPaths, normalizeAccountId } from "./paths.m
 import { resolveJidAliases } from "./jid-aliases.mjs";
 import { WhatsAppRuntime } from "./runtime.mjs";
 import {
-  cancelBeforeDispatch, describeReceipt, dispatchText, isDelivered, isNewPhoneChat, readReceipt, reserveText
+  cancelBeforeDispatch, describeReceipt, dispatchText, isNewPhoneChat, readReceipt, refreshReceipt, reserveText
 } from "./send-receipts.mjs";
 import { normalizeTtsProvider } from "./voice-replier.mjs";
 
@@ -780,22 +780,13 @@ server.tool(
     try {
       const accountId = await resolveAccountId(account);
       const dir = getAccountPaths(accountId).accountDir;
-      let record = readReceipt(dir, receiptId);
-      let note = "";
-      if (refresh) {
-        // The manager records receipts itself. Never open a second connection.
-        if (!(await getBridgeState()).ownsLiveSession) {
-          await (await getInitializedRuntime(accountId)).ensureConnected();
+      if (!refresh) return textResult(describeReceipt(readReceipt(dir, receiptId)));
+      return textResult(await refreshReceipt(dir, receiptId, async () => {
+        // A running manager owns the socket even if controller commands are disabled.
+        if (!(await getBridgeState()).processStatus.running) {
+          await (await getInitializedRuntime(accountId)).ensureConnected(15_000);
         }
-        // WhatsApp pushes receipts and has no status query. Wait for the push.
-        const deadline = Date.now() + 15_000;
-        do {
-          await new Promise(resolve => setTimeout(resolve, 500));
-          record = readReceipt(dir, receiptId);
-        } while (!isDelivered(record) && Date.now() < deadline);
-        note = isDelivered(record) ? "" : "\nConnected for 15 seconds. WhatsApp sent no delivery receipt in that time.";
-      }
-      return textResult(describeReceipt(record) + note);
+      }));
     } catch (error) {
       return textResult(error.message, { isError: true });
     }

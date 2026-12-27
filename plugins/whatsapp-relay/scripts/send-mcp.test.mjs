@@ -15,9 +15,17 @@ test("MCP first contact, receipt lookup and retry in a fresh process use one off
   await writeFile(path.join(root, "start.mjs"), [
     'import { WhatsAppRuntime } from "./scripts/runtime.mjs";',
     'import { EventEmitter } from "node:events";',
-    'import { writeFileSync } from "node:fs";',
+    'import { existsSync, writeFileSync } from "node:fs";',
     'WhatsAppRuntime.prototype.start = () => { throw Error("Real connections disabled"); };',
-    'WhatsAppRuntime.prototype.ensureConnected = async () => ({',
+    'import { recordStatusUpdates } from "./scripts/send-receipts.mjs";',
+    'let refreshCount = 0;',
+    'WhatsAppRuntime.prototype.ensureConnected = async function () {',
+    '  const status = ++refreshCount === 1 ? 3 : 4;',
+    '  if (existsSync("dispatch")) {',
+    '    const updates = [{key:{id:"fake1",fromMe:true},update:{status}}];',
+    '    setTimeout(() => recordStatusUpdates(this.paths.accountDir, updates), 850).unref();',
+    '  }',
+    '  return {',
     '  ev: new EventEmitter(), ws: new EventEmitter(),',
     '  onWhatsApp: async jid => [{ jid, exists: true }],',
     '  sendMessage: async function () {',
@@ -25,7 +33,8 @@ test("MCP first contact, receipt lookup and retry in a fresh process use one off
     '    this.ws.emit("CB:ack,class:message", {tag:"ack",attrs:{id:"fake1",class:"message"}});',
     '    return { key: { id:"fake1" } };',
     '  }',
-    '});',
+    '  };',
+    '};',
     'await import("./scripts/mcp-server.mjs");'
   ].join("\n"));
 
@@ -55,6 +64,9 @@ test("MCP first contact, receipt lookup and retry in a fresh process use one off
     const duplicate = await next.callTool(input);
     assert.match(duplicate.content[0].text, /Duplicate blocked/);
     assert.match(duplicate.content[0].text, /fake1/);
+    const refresh = () => next.callTool({ name: "whatsapp_send_status", arguments: { receiptId, refresh: true } });
+    assert.match((await refresh()).content[0].text, /fake1 \(delivery_ack\)/);
+    assert.match((await refresh()).content[0].text, /fake1 \(read\)/);
   } finally {
     await next.close();
   }
