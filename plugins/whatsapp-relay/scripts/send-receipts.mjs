@@ -2,10 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 
-import { assertCompanionSendAllowed, sendMessageWithAck } from "./send-message.mjs";
+import { MESSAGE_STATUS, assertCompanionSendAllowed, sendMessageWithAck, statusLabel } from "./send-message.mjs";
 
 const TEN_MINUTES = 600_000;
 const DAY = 86_400_000;
+// Delivery and read receipts can arrive days after the send.
+const RETENTION = 7 * DAY;
 const lastSweep = new Map();
 
 // Sweep at most once per account per hour during normal use. Skip files
@@ -18,9 +20,9 @@ function prune(dir, now) {
     if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
     const file = path.join(folder, name);
     try {
-      if (now - read(file)?.created < DAY) continue;
+      if (now - read(file)?.created < RETENTION) continue;
       change(dir, name.slice(0, 64), current => {
-        if (current && now - current.created >= DAY) unlinkSync(file);
+        if (current && now - current.created >= RETENTION) unlinkSync(file);
       });
     } catch {
       // A concurrent writer or a damaged record must not block other sends.
@@ -98,6 +100,58 @@ function transition(dir, id, update) {
   });
 }
 
+// A later server ack must not replace a delivery or read status.
+function strongest(previous, next) {
+  return (previous?.status ?? 0) > (next.status ?? 0) ? previous : next;
+}
+
+// Runs for the whole connection, so it also saves receipts that WhatsApp
+// queued while the relay was offline. Returns the number of updated messages.
+export function recordStatusUpdates(dir, items = []) {
+  const changes = new Map();
+  for (const { key, update } of items) {
+    const status = Number(update?.status);
+    if (key?.fromMe !== true || !key.id || !Number.isInteger(status) ||
+        status < MESSAGE_STATUS.DELIVERY_ACK || status > MESSAGE_STATUS.PLAYED) continue;
+    if (status > (changes.get(key.id) ?? 0)) changes.set(key.id, status);
+  }
+  if (!changes.size) return 0;
+  let names;
+  try {
+    names = readdirSync(path.join(dir, "send-receipts"));
+  } catch (error) {
+    if (error.code === "ENOENT") return 0;
+    throw error;
+  }
+  const newer = m => m && changes.has(m.messageId) && changes.get(m.messageId) > (m.status ?? 0);
+  let count = 0;
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    try {
+      if (!read(path.join(dir, "send-receipts", name))?.messages.some(newer)) continue;
+      change(dir, name.slice(0, 64), current => {
+        if (!current?.messages.some(newer)) return;
+        const messages = current.messages.map(m => {
+          if (!newer(m)) return m;
+          count += 1;
+          const status = changes.get(m.messageId);
+          return { ...m, status, statusLabel: statusLabel(status) };
+        });
+        const complete = messages.length === current.parts &&
+          messages.every(m => m?.status >= MESSAGE_STATUS.SERVER_ACK);
+        return { ...current, status: complete ? "sent" : current.status, messages };
+      });
+    } catch (error) {
+      console.warn("Could not save a WhatsApp delivery receipt", error.code ?? error.message);
+    }
+  }
+  return count;
+}
+
+export function isDelivered(record) {
+  return record.status === "sent" && record.messages.every(m => m.status >= MESSAGE_STATUS.DELIVERY_ACK);
+}
+
 export function cancelBeforeDispatch(dir, id) {
   return transition(dir, id, current => current.status === "queued" ? { ...current, status: "failed" } : null);
 }
@@ -107,7 +161,8 @@ export function describeReceipt(record, duplicate = false) {
     duplicate ? "Duplicate blocked. No new message sent." : "",
     "receipt: " + record.id, "status: " + record.status,
     ...record.messages.map(m => "message_id: " + m.messageId + " (" + m.statusLabel + ")"),
-    record.status === "sent" ? "WhatsApp accepted all parts. Only delivery_ack or higher confirms delivery."
+    isDelivered(record) ? "WhatsApp confirmed delivery of all parts."
+      : record.status === "sent" ? "WhatsApp accepted all parts. Only delivery_ack or higher confirms delivery."
       : record.status === "failed" ? "Stopped before dispatch."
       : "Check whatsapp_send_status or the phone before any further send."
   ].filter(Boolean).join("\n");
@@ -125,7 +180,7 @@ export async function dispatchText(runtime, { receiptId, chatId, newPhoneChat },
   const record = transition(dir, receiptId, current => {
     if (current.status !== "queued") return;
     claimed = true;
-    return { ...current, status: "sending" };
+    return { ...current, status: "sending", parts: parts.length };
   });
   if (!claimed) return record;
 
@@ -133,7 +188,7 @@ export async function dispatchText(runtime, { receiptId, chatId, newPhoneChat },
   function save(index, message) {
     return transition(dir, receiptId, current => {
       const messages = [...current.messages];
-      messages[index] = message;
+      messages[index] = strongest(messages[index], message);
       const status = message.statusLabel === "error" ? "rejected"
         : messages.length === parts.length ? "sent"
         : current.status === "unconfirmed" ? "partial" : "sending";

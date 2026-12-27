@@ -24,6 +24,7 @@ import {
   hasValidCredentialsSync,
   useRobustMultiFileAuthState
 } from "./robust-auth-state.mjs";
+import { recordStatusUpdates } from "./send-receipts.mjs";
 import { WhatsAppStore } from "./store.mjs";
 
 const require = createRequire(import.meta.url);
@@ -288,6 +289,15 @@ export class WhatsAppRuntime {
       for (const message of messages ?? []) {
         this.store.ingestMessage(message);
       }
+    });
+
+    socket.ev.on("messages.update", (updates) => {
+      try {
+        recordStatusUpdates(this.paths.accountDir, updates);
+      } catch (error) {
+        console.warn("Could not save WhatsApp delivery receipts", error.code ?? error.message);
+      }
+      this.events.emit("messages.update", updates);
     });
 
     socket.ev.on("connection.update", (update) => {

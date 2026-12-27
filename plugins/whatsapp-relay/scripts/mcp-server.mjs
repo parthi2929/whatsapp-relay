@@ -18,7 +18,7 @@ import { defaultAccountId, getAccountPaths, normalizeAccountId } from "./paths.m
 import { resolveJidAliases } from "./jid-aliases.mjs";
 import { WhatsAppRuntime } from "./runtime.mjs";
 import {
-  cancelBeforeDispatch, describeReceipt, dispatchText, isNewPhoneChat, readReceipt, reserveText
+  cancelBeforeDispatch, describeReceipt, dispatchText, isDelivered, isNewPhoneChat, readReceipt, reserveText
 } from "./send-receipts.mjs";
 import { normalizeTtsProvider } from "./voice-replier.mjs";
 
@@ -770,12 +770,32 @@ server.tool(
 
 server.tool(
   "whatsapp_send_status",
-  "Look up a relay receipt without connecting or sending. Use the same account as the original send.",
-  { account: z.string().min(1).optional(), receiptId: z.string().min(1) },
-  async ({ account, receiptId }) => {
+  "Look up a relay receipt without sending. Use the same account as the original send. By default it reads the saved status. Set refresh to true to connect and collect delivery and read receipts that WhatsApp sent while the relay was offline.",
+  {
+    account: z.string().min(1).optional(),
+    receiptId: z.string().min(1),
+    refresh: z.boolean().optional()
+  },
+  async ({ account, receiptId, refresh = false }) => {
     try {
-      const paths = getAccountPaths(await resolveAccountId(account));
-      return textResult(describeReceipt(readReceipt(paths.accountDir, receiptId)));
+      const accountId = await resolveAccountId(account);
+      const dir = getAccountPaths(accountId).accountDir;
+      let record = readReceipt(dir, receiptId);
+      let note = "";
+      if (refresh) {
+        // The manager records receipts itself. Never open a second connection.
+        if (!(await getBridgeState()).ownsLiveSession) {
+          await (await getInitializedRuntime(accountId)).ensureConnected();
+        }
+        // WhatsApp pushes receipts and has no status query. Wait for the push.
+        const deadline = Date.now() + 15_000;
+        do {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          record = readReceipt(dir, receiptId);
+        } while (!isDelivered(record) && Date.now() < deadline);
+        note = isDelivered(record) ? "" : "\nConnected for 15 seconds. WhatsApp sent no delivery receipt in that time.";
+      }
+      return textResult(describeReceipt(record) + note);
     } catch (error) {
       return textResult(error.message, { isError: true });
     }

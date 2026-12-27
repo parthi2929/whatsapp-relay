@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { sendMessageWithAck } from "./send-message.mjs";
-import { reserveText, dispatchText, readReceipt, describeReceipt, isNewPhoneChat } from "./send-receipts.mjs";
+import { recordStatusUpdates, isDelivered, reserveText, dispatchText, readReceipt, describeReceipt, isNewPhoneChat } from "./send-receipts.mjs";
 
 const jid = "19995550123@s.whatsapp.net";
 const ackEvent = "CB:ack,class:message";
@@ -182,7 +182,44 @@ test("a late receipt updates the original record while a duplicate stays blocked
 test("old receipts expire on subsequent use without releasing a fresh reservation", t => {
   const { dir, reserve } = fixture(t);
   const first = reserve();
-  const next = reserveText(dir, jid, "second", "", Date.now() + 86_400_001);
+  const next = reserveText(dir, jid, "second", "", Date.now() + 7 * 86_400_000 + 1);
   assert.throws(() => readReceipt(dir, first.receipt.id), /expired/);
   assert.equal(readReceipt(dir, next.receipt.id).status, "queued");
+});
+
+test("delivery and read receipts after the server ack update the saved receipt, also after a restart", async t => {
+  const { dir, runtime, payload } = fixture(t);
+  const job = payload();
+  await dispatchText(runtime, job, ["hello"]);
+  const push = (status, id = "msg1", fromMe = true) => recordStatusUpdates(dir, [{ key: { id, fromMe }, update: { status } }]);
+  const label = () => readReceipt(dir, job.receiptId).messages[0].statusLabel;
+  assert.equal(label(), "server_ack");
+  assert.equal(push(3, "other"), 0);
+  assert.equal(push(3, "msg1", false), 0);
+  assert.equal(isDelivered(readReceipt(dir, job.receiptId)), false);
+  assert.equal(push(3), 1);
+  assert.equal(label(), "delivery_ack");
+  assert.equal(push(4), 1);
+  assert.equal(push(3), 0);
+  assert.equal(label(), "read");
+  assert.match(describeReceipt(readReceipt(dir, job.receiptId)), /confirmed delivery/);
+});
+
+test("a delivery receipt resolves an unconfirmed send and ignores accounts without receipts", async t => {
+  const { dir, runtime, socket, payload } = fixture(t);
+  const update = [{ key: { id: "late", fromMe: true }, update: { status: 3 } }];
+  assert.equal(recordStatusUpdates(dir, update), 0);
+  const job = payload();
+  socket.sendMessage = async () => ({ key: { id: "late" } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = assert.rejects(dispatchText(runtime, job, ["hello"]), { code: "ERR_WHATSAPP_ACK_TIMEOUT" });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(15001);
+  await result;
+  assert.equal(recordStatusUpdates(dir, update), 1);
+  socket.ack("late");
+  await new Promise(resolve => setImmediate(resolve));
+  const saved = readReceipt(dir, job.receiptId);
+  assert.equal(saved.status, "sent");
+  assert.equal(saved.messages[0].statusLabel, "delivery_ack");
 });

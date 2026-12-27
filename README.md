@@ -163,9 +163,9 @@ Tags are lowercase account names without the `@` when passed to tools. In prose,
 
 ### Send confirmations and retries
 
-For an uncached contact, supply a verified international phone JID in chatId. The relay checks the exact number before sending. Keep the receipt ID. Call whatsapp_send_status with the same account and receiptId to check a queued or uncertain send without opening another WhatsApp connection.
+For an uncached contact, supply a verified international phone JID in chatId. The relay checks the exact number before sending. Keep the receipt ID. Call whatsapp_send_status with the same account and receiptId to check a queued or uncertain send without opening another WhatsApp connection. Set refresh to true to connect and collect delivery and read receipts that arrived while the relay was offline.
 
-WhatsApp confirms acceptance with server_ack. A delivery_ack, read or played receipt also confirms delivery. After the 15-second confirmation window, the relay listens for another two minutes while the connection stays open. Check the phone if a send remains unconfirmed.
+WhatsApp confirms acceptance with server_ack. A delivery_ack, read or played receipt also confirms delivery. While the account is connected, the relay saves each later delivery or read receipt. It keeps receipts for 7 days. Check the phone if a send remains unconfirmed.
 
 The MCP text tool blocks identical requests for the same account and recipient for 10 minutes after a confirmed send. It holds uncertain requests for 24 hours. An explicitly requested repeat can use a distinct repeatId. Reuse that ID on retries. Receipts under the local account directory contain IDs, timestamps and status. The relay removes old records during subsequent use. Keep this directory private.
 
