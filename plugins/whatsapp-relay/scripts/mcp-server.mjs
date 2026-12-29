@@ -18,7 +18,7 @@ import { defaultAccountId, getAccountPaths, normalizeAccountId } from "./paths.m
 import { resolveJidAliases } from "./jid-aliases.mjs";
 import { WhatsAppRuntime } from "./runtime.mjs";
 import {
-  cancelBeforeDispatch, describeReceipt, dispatchText, isNewPhoneChat, readReceipt, refreshReceipt, reserveText
+  cancelBeforeDispatch, describeReceipt, isNewPhoneChat, readReceipt, refreshReceipt, reserveText
 } from "./send-receipts.mjs";
 import { normalizeTtsProvider } from "./voice-replier.mjs";
 
@@ -106,16 +106,19 @@ async function getBridgeState() {
   };
 }
 
-async function ensureDirectRuntimeAvailable(action, account = null) {
-  const runtime = await getInitializedRuntime(account);
-  const bridgeState = await getBridgeState();
-  if (bridgeState.ownsLiveSession) {
-    throw new Error(
-      `${action} is unavailable while the WhatsApp relay manager is running because the daemon owns the live WhatsApp sessions. Stop the bridge or use cached data.`
-    );
+// Only the relay manager may open a WhatsApp connection. A second process that
+// shares the same key files can overwrite keys and make messages unreadable.
+function requireRelayRunning(processStatus) {
+  if (!processStatus.running) {
+    throw new Error("WhatsApp relay is off. Start it first.");
   }
+}
 
-  return runtime.ensureConnected();
+async function refuseDirectConnection(action) {
+  requireRelayRunning((await getBridgeState()).processStatus);
+  throw new Error(
+    `${action} is unavailable because the WhatsApp relay manager owns the live WhatsApp sessions. Use cached data.`
+  );
 }
 
 function controllerSummaryLines(config, processStatus) {
@@ -738,7 +741,7 @@ server.tool(
   },
   async ({ account, chatId, chatName, count = 50 }) => {
     try {
-      await ensureDirectRuntimeAvailable("History sync", account);
+      await refuseDirectConnection("History sync");
       const runtime = await getInitializedRuntime(account);
       const resolution = await resolveChatOrError(runtime, { chatId, chatName });
       const result = await runtime.syncChatHistory({
@@ -770,7 +773,7 @@ server.tool(
 
 server.tool(
   "whatsapp_send_status",
-  "Look up a relay receipt without sending. Use the same account as the original send. By default it reads the saved status. Set refresh to true to connect and collect delivery and read receipts that WhatsApp sent while the relay was offline.",
+  "Look up a relay receipt without sending. Use the same account as the original send. By default it reads the saved status. Set refresh to true to wait up to 15 seconds for new delivery and read receipts from the running relay.",
   {
     account: z.string().min(1).optional(),
     receiptId: z.string().min(1),
@@ -781,11 +784,9 @@ server.tool(
       const accountId = await resolveAccountId(account);
       const dir = getAccountPaths(accountId).accountDir;
       if (!refresh) return textResult(describeReceipt(readReceipt(dir, receiptId)));
+      requireRelayRunning((await getBridgeState()).processStatus);
       return textResult(await refreshReceipt(dir, receiptId, async () => {
-        // A running manager owns the socket even if controller commands are disabled.
-        if (!(await getBridgeState()).processStatus.running) {
-          await (await getInitializedRuntime(accountId)).ensureConnected(15_000);
-        }
+        // The running manager records new receipts. This process only waits for them.
       }));
     } catch (error) {
       return textResult(error.message, { isError: true });
@@ -808,13 +809,13 @@ server.tool(
   async ({ account, chatId, chatName, text, repeatId }) => {
     try {
       if (!text.trim()) throw new Error("Message text is empty.");
+      requireRelayRunning((await getBridgeState()).processStatus);
       const runtime = await getInitializedRuntime(account);
       const resolution = await resolveChatOrError(runtime, { chatId, chatName, allowNewPhone: true });
       const chat = resolution.chat;
       const canonical = chat.id.endsWith("@lid")
         ? (resolution.aliases.find(isNewPhoneChat) ?? chat.id)
         : chat.id;
-      const bridge = await getBridgeState();
       const dir = runtime.paths.accountDir;
       const { receipt, duplicate } = reserveText(dir, canonical, text, repeatId);
       if (duplicate) return textResult(describeReceipt(receipt, true));
@@ -822,17 +823,13 @@ server.tool(
         accountId: runtime.accountId, chatId: chat.id, text, receiptId: receipt.id,
         newPhoneChat: Boolean(resolution.newPhoneChat)
       };
-      if (bridge.ownsLiveSession) {
-        try {
-          await enqueueControllerCommand({ type: "send_message", payload });
-        } catch (error) {
-          cancelBeforeDispatch(dir, receipt.id);
-          throw error;
-        }
-        return textResult(describeReceipt(receipt));
+      try {
+        await enqueueControllerCommand({ type: "send_message", payload });
+      } catch (error) {
+        cancelBeforeDispatch(dir, receipt.id);
+        throw error;
       }
-      const result = await dispatchText(runtime, payload, [text]);
-      return textResult(describeReceipt(result));
+      return textResult(describeReceipt(receipt));
     } catch (error) {
       return textResult(error.message, { isError: true });
     }

@@ -62,6 +62,7 @@ Use this skill when the user wants to connect one or more WhatsApp accounts, ins
    Voice notes are transcribed locally with Parakeet v3 via `uvx` and `ffmpeg`, and short low-confidence transcripts are rejected so the chat can retry instead of sending a bad prompt to Codex.
    Outbound voice replies are synthesized locally through Chatterbox by default. English uses Turbo, and supported non-English replies route through Chatterbox Multilingual. macOS `say` remains available as an explicit fallback.
    While the bridge is running, treat the relay manager as the sole owner of all enabled live WhatsApp sessions. Prefer cached reads from MCP tools and route outbound messages through the bridge instead of reconnecting a second socket.
+   When the relay manager is off, sends, history sync and status refresh stop with "WhatsApp relay is off. Start it first." Tell the user, and start it only with their approval.
    If the allowed controller is the same WhatsApp account linked to the plugin, the self chat can be used as the control surface and should be treated as a valid source of prompts.
 
 ## Local state
@@ -75,10 +76,10 @@ Use this skill when the user wants to connect one or more WhatsApp accounts, ins
 - Do not guess a chat if multiple names match. List candidates first.
 - When reading or syncing by phone number, phone JID, or LID JID, resolve chat aliases first with `whatsapp_resolve_chat` or rely on alias-aware `whatsapp_read_messages` / `whatsapp_sync_history`; inspect all candidate chats before concluding a response is missing.
 - Do not guess an account tag if the user has more than one configured account and the target is ambiguous. Ask for the tag or list accounts.
-- If the user asks for older messages that are not in the local cache yet, use `whatsapp_sync_history` before concluding the history is unavailable.
+- If the user asks for older messages that are not in the local cache yet, `whatsapp_sync_history` cannot fetch them, because the relay manager owns the connection. Tell the user that the older messages are outside the cache.
 - Keep outbound messages short and explicit when the user asks you to send one.
 - Use whatsapp_send_message for sends. For a new contact, use the verified international number as the exact chatId ending in @s.whatsapp.net. The relay checks it with WhatsApp.
-- Save the receipt ID and account. Use whatsapp_send_status to check queued or unconfirmed sends. Set refresh to true to connect and collect the latest delivery and read receipts. A server_ack confirms WhatsApp accepted the message. Claim delivery only with delivery_ack, read or played.
+- Save the receipt ID and account. Use whatsapp_send_status to check queued or unconfirmed sends. Set refresh to true to wait for the latest delivery and read receipts from the running relay. A server_ack confirms WhatsApp accepted the message. Claim delivery only with delivery_ack, read or played.
 - Never resend on a timeout or missing chat. Check the original receipt or the phone. Use a new repeatId only when the user explicitly requests an intentional repeat. Keep that ID stable across retries.
 - Multi-message sends use the relay's built-in outbound pacing. The first message can send immediately. Every later message waits for a cryptographically random 4.00-14.00-second send interval, and consecutive planned intervals differ by at least 4.00 seconds. Keep batch sends on the shared relay runtime so this safeguard applies automatically.
 - Stop outbound work when WhatsApp reports an active linked-device restriction. Resume after WhatsApp lifts the restriction or use the primary phone app.

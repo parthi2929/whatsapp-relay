@@ -163,7 +163,7 @@ Tags are lowercase account names without the `@` when passed to tools. In prose,
 
 ### Send confirmations and retries
 
-For an uncached contact, supply a verified international phone JID in chatId. The relay checks the exact number before sending. Keep the receipt ID. Call whatsapp_send_status with the same account and receiptId to check a queued or uncertain send without opening another WhatsApp connection. Set refresh to true to connect and collect delivery and read receipts that arrived while the relay was offline.
+For an uncached contact, supply a verified international phone JID in chatId. The relay checks the exact number before sending. Keep the receipt ID. Call whatsapp_send_status with the same account and receiptId to check a queued or uncertain send without opening another WhatsApp connection. Set refresh to true to wait for new delivery and read receipts from the running relay. When the relay manager is off, sends, history sync and refresh stop with "WhatsApp relay is off. Start it first."
 
 WhatsApp confirms acceptance with server_ack. A delivery_ack, read or played receipt also confirms delivery. While the account is connected, the relay saves each later delivery or read receipt. A refresh waits up to 15 seconds for delivery or, if delivery is already confirmed, for a read receipt. Each message ID remains available for 7 days, even if you send the same text again. Check the phone if a send remains unconfirmed.
 
